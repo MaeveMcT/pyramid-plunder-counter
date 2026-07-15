@@ -13,7 +13,9 @@ Of course you can adjust the plugin config to remove/add any of these to your in
 
 <img width="299" height="434" alt="image" src="https://github.com/user-attachments/assets/9faf98d4-a900-46ff-993d-9766024c585c" />
 
-The plugin also allows you to save data between sessions, so when you shut down the game your progress is saved.
+The plugin also remembers which Sophanem pyramid entrance most recently led to the Guardian mummy and highlights the door model. The remembered door lasts for the current RuneLite session only. If that same entrance is tried again without finding the mummy, the highlight is cleared.
+
+The plugin allows you to save counter data between sessions, so when you shut down the game your progress is saved.
 
 Lastly, you can choose to manually reset any of these stats if you want to start the counter from 0 by shift-right clicking the infobox
 

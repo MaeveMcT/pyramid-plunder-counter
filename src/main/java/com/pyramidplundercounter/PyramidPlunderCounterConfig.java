@@ -1,5 +1,7 @@
 package com.pyramidplundercounter;
 
+import java.awt.Color;
+import net.runelite.client.config.Alpha;
 import net.runelite.client.config.Config;
 import net.runelite.client.config.ConfigGroup;
 import net.runelite.client.config.ConfigItem;
@@ -87,5 +89,26 @@ public interface PyramidPlunderCounterConfig extends Config
 
 	default boolean showResetTooltip() {
 		return false;
+	}
+
+	@ConfigItem(
+		position = 8,
+		keyName = "highlightLastGoodDoor",
+		name = "Highlight last good door",
+		description = "Highlights the last entrance where the Guardian mummy was found"
+	)
+	default boolean highlightLastGoodDoor() {
+		return true;
+	}
+
+	@Alpha
+	@ConfigItem(
+		position = 9,
+		keyName = "lastGoodDoorColor",
+		name = "Door highlight color",
+		description = "Color used to highlight the last entrance where the Guardian mummy was found"
+	)
+	default Color lastGoodDoorColor() {
+		return new Color(0, 255, 0, 100);
 	}
 }

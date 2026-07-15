@@ -8,6 +8,7 @@ import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.*;
 import net.runelite.api.events.*;
+import net.runelite.api.coords.WorldPoint;
 import net.runelite.client.RuneLite;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
@@ -21,9 +22,12 @@ import java.io.*;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 
 @Slf4j
@@ -46,6 +50,14 @@ public class PyramidPlunderCounterPlugin extends Plugin
 	private HashMap<Integer, Double> sceptreChance = new HashMap<>();
 	private HashMap<Integer, Integer> petBaseChance = new HashMap<>();
 	private static final int PYRAMID_PLUNDER_REGION = 7749;
+	private static final int MAX_PENDING_DOOR_TICKS = 30;
+	private static final Set<Integer> PYRAMID_ENTRANCE_IDS = new HashSet<>(Arrays.asList(
+		20956, 20974, 20975, // north
+		20976, 20977, 20978, // east
+		20979, 20987, 21251, // south
+		21252, 21253, 21254, // west
+		26622, 26623, 26624, 26625 // multi-locs seen by some client revisions
+	));
 	static final String GRAND_GOLD_CHEST_TARGET = "<col=ffff>Grand Gold Chest";
 	static final String SARCOPHAGUS_TARGET = "<col=ffff>Sarcophagus";
 	static final String SPEAR_TRAP = "<col=ffff>Speartrap";
@@ -74,6 +86,9 @@ public class PyramidPlunderCounterPlugin extends Plugin
 	private PyramidPlunderCounterOverlay overlay;
 
 	@Inject
+	private PyramidPlunderDoorOverlay doorOverlay;
+
+	@Inject
 	private Gson GSON;
 	public static File DATA_FOLDER;
 	static {
@@ -82,6 +97,12 @@ public class PyramidPlunderCounterPlugin extends Plugin
 	}
 	boolean savedOutside = false;
 	boolean loadedSession = false;
+
+	private TileObject highlightedDoor;
+	private WorldPoint lastGoodDoor;
+	private WorldPoint pendingDoor;
+	private int pendingDoorTicks;
+	private int timerAtDoorAttempt;
 
 	@Override
 	protected void startUp() throws Exception
@@ -93,6 +114,10 @@ public class PyramidPlunderCounterPlugin extends Plugin
 		}
 
 		overlayManager.add(overlay);
+		overlayManager.add(doorOverlay);
+		lastGoodDoor = null;
+		pendingDoor = null;
+		highlightedDoor = null;
 		sceptreChance.put(1, 1.0/4200);
 		sceptreChance.put(2, 1.0/2800);
 		sceptreChance.put(3, 1.0/1600);
@@ -116,6 +141,10 @@ public class PyramidPlunderCounterPlugin extends Plugin
 	protected void shutDown() throws Exception
 	{
 		overlayManager.remove(overlay);
+		overlayManager.remove(doorOverlay);
+		lastGoodDoor = null;
+		pendingDoor = null;
+		highlightedDoor = null;
 
 		String username = client.getLocalPlayer().getName();
 		if (username != null) exportData(new File(DATA_FOLDER, username + ".json"));
@@ -130,6 +159,8 @@ public class PyramidPlunderCounterPlugin extends Plugin
 	@Subscribe
 	public void onGameTick(GameTick gameTick)
 	{
+		updateLastGoodDoor();
+
 		if (!loadedSession && client.getGameState().equals(GameState.LOGGED_IN)) {
 			importData();
 			loadedSession = true;
@@ -181,6 +212,18 @@ public class PyramidPlunderCounterPlugin extends Plugin
 	@Subscribe
 	public void onMenuOptionClicked(MenuOptionClicked menuOptionClicked)
 	{
+		if (PYRAMID_ENTRANCE_IDS.contains(menuOptionClicked.getId())
+			&& "Enter".equalsIgnoreCase(menuOptionClicked.getMenuOption()))
+		{
+			pendingDoor = WorldPoint.fromScene(
+				client,
+				menuOptionClicked.getParam0(),
+				menuOptionClicked.getParam1(),
+				client.getPlane());
+			pendingDoorTicks = 0;
+			timerAtDoorAttempt = client.getVarbitValue(PYRAMID_PLUNDER_TIMER);
+		}
+
 		if (isInPyramidPlunder()) {
 			if (menuOptionClicked.getMenuTarget().equals(SPEAR_TRAP)) {
 				usingSpearTrap = true;
@@ -196,6 +239,11 @@ public class PyramidPlunderCounterPlugin extends Plugin
 	@Subscribe
 	public void onNpcSpawned(NpcSpawned npcSpawned)
 	{
+		if (pendingDoor != null && isGuardianMummy(npcSpawned.getNpc()))
+		{
+			confirmPendingDoor();
+		}
+
 		if (isInPyramidPlunder()) {
 			// GRAND CHEST looting was unsuccessful if a scarab swarm spawns and targets you. You still get a chance at the sceptre
 			if (usingChestOrSarco && npcSpawned.getNpc().getName().equals("Scarab Swarm")) {
@@ -224,6 +272,152 @@ public class PyramidPlunderCounterPlugin extends Plugin
 				spawnedNPC.clear();
 			}
 		}
+	}
+
+	@Subscribe
+	public void onGameStateChanged(GameStateChanged event)
+	{
+		if (event.getGameState() == GameState.LOADING || event.getGameState() == GameState.LOGIN_SCREEN)
+		{
+			highlightedDoor = null;
+		}
+	}
+
+	@Subscribe
+	public void onWallObjectSpawned(WallObjectSpawned event)
+	{
+		considerForDoorHighlight(event.getWallObject());
+	}
+
+	@Subscribe
+	public void onGameObjectSpawned(GameObjectSpawned event)
+	{
+		considerForDoorHighlight(event.getGameObject());
+	}
+
+	@Subscribe
+	public void onWallObjectDespawned(WallObjectDespawned event)
+	{
+		clearIfHighlighted(event.getWallObject());
+	}
+
+	@Subscribe
+	public void onGameObjectDespawned(GameObjectDespawned event)
+	{
+		clearIfHighlighted(event.getGameObject());
+	}
+
+	private void updateLastGoodDoor()
+	{
+		if (pendingDoor != null)
+		{
+			for (NPC npc : client.getNpcs())
+			{
+				if (isGuardianMummy(npc))
+				{
+					confirmPendingDoor();
+					break;
+				}
+			}
+
+			if (pendingDoor != null && timerAtDoorAttempt <= 0
+				&& client.getVarbitValue(PYRAMID_PLUNDER_TIMER) > 0)
+			{
+				confirmPendingDoor();
+			}
+
+			if (pendingDoor != null && ++pendingDoorTicks > MAX_PENDING_DOOR_TICKS)
+			{
+				if (pendingDoor.equals(lastGoodDoor))
+				{
+					lastGoodDoor = null;
+					highlightedDoor = null;
+				}
+				pendingDoor = null;
+			}
+		}
+
+		if (config.highlightLastGoodDoor() && lastGoodDoor != null && highlightedDoor == null)
+		{
+			highlightedDoor = findDoorAt(lastGoodDoor);
+		}
+		else if (!config.highlightLastGoodDoor())
+		{
+			highlightedDoor = null;
+		}
+	}
+
+	private static boolean isGuardianMummy(NPC npc)
+	{
+		return npc.getId() == NpcID.GUARDIAN_MUMMY || npc.getId() == NpcID.ANNOYED_GUARDIAN_MUMMY;
+	}
+
+	private void confirmPendingDoor()
+	{
+		lastGoodDoor = pendingDoor;
+		pendingDoor = null;
+		log.debug("Remembered good Pyramid Plunder entrance for this session: {}", lastGoodDoor);
+	}
+
+	private void considerForDoorHighlight(TileObject object)
+	{
+		if (config.highlightLastGoodDoor() && lastGoodDoor != null
+			&& matchesDoor(object, lastGoodDoor))
+		{
+			highlightedDoor = object;
+		}
+	}
+
+	private void clearIfHighlighted(TileObject object)
+	{
+		if (object == highlightedDoor)
+		{
+			highlightedDoor = null;
+		}
+	}
+
+	private TileObject findDoorAt(WorldPoint point)
+	{
+		Tile[][][] tiles = client.getScene().getTiles();
+		for (Tile[][] plane : tiles)
+		{
+			for (Tile[] row : plane)
+			{
+				for (Tile tile : row)
+				{
+					if (tile == null)
+					{
+						continue;
+					}
+
+					WallObject wall = tile.getWallObject();
+					if (matchesDoor(wall, point))
+					{
+						return wall;
+					}
+
+					for (GameObject gameObject : tile.getGameObjects())
+					{
+						if (matchesDoor(gameObject, point))
+						{
+							return gameObject;
+						}
+					}
+				}
+			}
+		}
+		return null;
+	}
+
+	private static boolean matchesDoor(TileObject object, WorldPoint point)
+	{
+		return object != null && PYRAMID_ENTRANCE_IDS.contains(object.getId())
+			&& point.equals(object.getWorldLocation());
+	}
+
+	TileObject getHighlightedDoor()
+	{
+		return highlightedDoor;
 	}
 
 	public boolean isInPyramidPlunder()
